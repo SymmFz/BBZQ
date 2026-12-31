@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import io.github.bbzq.ModuleSettings
@@ -58,6 +59,48 @@ class MediaSessionFixHook(env: RoamingEnv) : BaseRoamingHook(env) {
         private val coverFetchExecutor = io.github.bbzq.feats.BbzqExecutors.newFixedDaemonPool("BBZQ-CoverFetch", 2)
 
         private const val MAX_COVER_DIM = 720
+        private val BITMAP_METADATA_KEYS = setOf(
+            "android.media.metadata.ALBUM_ART",
+            "android.media.metadata.ART",
+            "android.media.metadata.DISPLAY_ICON",
+        )
+
+        @Suppress("DEPRECATION")
+        private fun isSameCompatMetadata(
+            incoming: Any,
+            previous: Any,
+            allowExistingCoverOnly: Boolean = false,
+        ): Boolean = runCatching {
+            val inBundle = incoming.javaClass.getMethod("getBundle").invoke(incoming) as? Bundle ?: return@runCatching false
+            val prevBundle = previous.javaClass.getMethod("getBundle").invoke(previous) as? Bundle ?: return@runCatching false
+            if (allowExistingCoverOnly) {
+                val prevCover = (prevBundle.get("android.media.metadata.ALBUM_ART") as? Bitmap)
+                    ?: (prevBundle.get("android.media.metadata.ART") as? Bitmap)
+                if (prevCover == null || prevCover.isRecycled) return@runCatching false
+            }
+            val inKeys = if (allowExistingCoverOnly) {
+                inBundle.keySet().filterNotTo(HashSet()) { it in BITMAP_METADATA_KEYS || inBundle.get(it) is Bitmap }
+            } else {
+                inBundle.keySet()
+            }
+            val prevKeys = if (allowExistingCoverOnly) {
+                prevBundle.keySet().filterNotTo(HashSet()) { it in BITMAP_METADATA_KEYS || prevBundle.get(it) is Bitmap }
+            } else {
+                prevBundle.keySet()
+            }
+            if (inKeys != prevKeys) return@runCatching false
+            for (key in inKeys) {
+                val a = inBundle.get(key)
+                val b = prevBundle.get(key)
+                val same = when {
+                    a is Bitmap && b is Bitmap -> a === b || (!a.isRecycled && !b.isRecycled && a.sameAs(b))
+                    a is CharSequence && b is CharSequence -> a.toString() == b.toString()
+                    else -> a == b
+                }
+                if (!same) return@runCatching false
+            }
+            true
+        }.getOrDefault(false)
 
         fun createSafeCopy(src: Bitmap, maxDim: Int = MAX_COVER_DIM): Bitmap? {
             return runCatching {
@@ -291,6 +334,13 @@ class MediaSessionFixHook(env: RoamingEnv) : BaseRoamingHook(env) {
             // If this is our own metadata object, avoid re-processing and re-copying
             if (metadata === lastCompatMetadataObj) return@hookBefore
 
+            // Skip repeated identical setMetadata calls that otherwise parcel new ashmem bitmap FDs per call
+            val prevMeta = lastCompatMetadataObj
+            if (prevSession === session && prevMeta != null && isSameCompatMetadata(metadata, prevMeta)) {
+                param.result = null
+                return@hookBefore
+            }
+
             val mediaKey = runCatching {
                 val getString = metadata.javaClass.getMethod("getString", String::class.java)
                 (getString.invoke(metadata, "android.media.metadata.MEDIA_ID")
@@ -339,6 +389,12 @@ class MediaSessionFixHook(env: RoamingEnv) : BaseRoamingHook(env) {
                 lastCompatMetadataObj = metadata
             } else {
                 val cached = if (mediaKey != null && mediaKey == currentCoverMediaKey) lastValidCoverBitmap else null
+                if (prevSession === session && cached != null && !cached.isRecycled && prevMeta != null &&
+                    isSameCompatMetadata(metadata, prevMeta, allowExistingCoverOnly = true)
+                ) {
+                    param.result = null
+                    return@hookBefore
+                }
                 if (cached != null && !cached.isRecycled && builderClass != null) {
                     val _ = runCatching {
                         val constructor = builderClass.getConstructor(metadata.javaClass)
